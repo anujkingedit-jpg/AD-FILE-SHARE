@@ -70,6 +70,9 @@ async def _set_commands():
                     BotCommand("broadcast", "Message every Bot 2 user"),
                     BotCommand("setautodelete", "Auto-delete timer"),
                     BotCommand("withfilemessages", "Deletion notice text"),
+                    BotCommand("setforcesub", "Require a channel to join"),
+                    BotCommand("forcesublist", "Required channels"),
+                    BotCommand("forcesubremove", "Remove a required channel"),
                     BotCommand("checkram", "RAM usage")]
         for admin_id in config.ADMIN_IDS:
             try:

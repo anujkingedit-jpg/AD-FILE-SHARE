@@ -620,8 +620,19 @@ async def _copy_delivery_message(bot, **kwargs):
     return None
 
 
+def _has_files(item):
+    """v4.9.31: ANY deliverable media — a cover + PDF post has no videos."""
+    return bool(item and (item.get('videos') or item.get('srts')
+                          or item.get('docs')))
+
+
 async def _deliver_files(bot, chat_id, item, *, index=None, note=True):
-    """Copy selected video(s) and subtitles without downloading video bytes.
+    """Copy selected video(s), subtitles and documents without downloading bytes.
+
+    v4.9.31: documents (PDF/zip/epub/...) are first-class: they are copied
+    after the videos and subtitles with the same protect_content flag, the
+    same per-copy gap and one auto-delete entry each. An item with no video
+    but a PDF still delivers that PDF.
 
     This restores individual server-side copies, not album grouping. Queue
     each successful copy for deletion immediately, even if a later copy fails.
@@ -637,10 +648,19 @@ async def _deliver_files(bot, chat_id, item, *, index=None, note=True):
     minutes = await _autodelete_minutes(chat_id, category)
     protect = await _protect_flag(category)
     videos = item.get('videos') or []
-    selected = videos if index is None else [videos[index]]
+    docs = item.get('docs') or []
+    if index is None:
+        selected = list(videos)
+    elif 0 <= index < len(videos):
+        selected = [videos[index]]
+    else:
+        # Legacy button or a no-video item: never crash, never skip the files.
+        selected = []
     entries = [(v, True) for v in selected]
-    if index is None or index == 0:
+    if index is None or index == 0 or not videos:
         entries += [(s, False) for s in (item.get('srts') or [])]
+    # Documents belong to the ITEM, not to one version: always delivered last.
+    entries += [(d, False) for d in docs]
     count = 0
     failed = 0
     for pos, (media, is_video) in enumerate(entries):
@@ -730,7 +750,9 @@ async def _process_delivery_once(bot, chat_id, user_id, file_id, token):
         return
 
     item = await db.get_item_by_file_id(file_id)
-    if not item or not item.get("videos"):
+    # v4.9.31: a document-only item (cover + PDF) has no videos; it must still
+    # deliver. Before this, EVERY PDF post died here with "no longer available".
+    if not _has_files(item):
         await bot.send_message(chat_id, "❌ This file is no longer available.")
         return
 
@@ -771,8 +793,9 @@ async def _process_delivery_once(bot, chat_id, user_id, file_id, token):
         await bot.send_message(chat_id,
                                "❌ Delivery channel is not configured.")
         return
-    log.info("delivering %s: %d videos + %d srts -> user %s",
-             file_id, len(item["videos"]), len(item.get("srts") or []),
+    log.info("delivering %s: %d videos + %d srts + %d docs -> user %s",
+             file_id, len(item.get("videos") or []),
+             len(item.get("srts") or []), len(item.get("docs") or []),
              chat_id)
     delivered = await _deliver_files(bot, chat_id, item)
     if delivered:
@@ -824,7 +847,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/start — Start the bot (re-sends your held files)\n"
         "/help — Show this list\n\n"
         "Files arrive when you tap 📥 Get File in the main bot — every "
-        "video and subtitle of the post is delivered together, in one go.")
+        "video, subtitle and document (📄 PDF and other files) of the post "
+        "are delivered together, in one go.")
     if update.effective_user and await is_admin(update.effective_user.id):
         text += (
             "\n\n🛠 <b>Admin commands</b>\n"
@@ -833,6 +857,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "\n<b>▸ Delivery</b>\n"
             "/setautodelete &lt;time&gt; — auto-delete timer for delivered files\n"
             "/withfilemessages [time] &lt;text&gt; — the deletion notice text\n"
+            "\n<b>▸ Force-subscribe</b> (same shared list as Bot 1)\n"
+            "/setforcesub &lt;channel_id | off&gt; [category] — require a channel to join\n"
+            "/forcesublist — every required channel (global + per category)\n"
+            "/forcesubremove &lt;channel_id | category | global&gt; — remove one\n"
             "\n<b>▸ System</b>\n"
             "/checkram — RAM usage: both bots together + per-bot estimate")
     await update.message.reply_text(text, parse_mode="HTML")
@@ -876,11 +904,14 @@ async def on_download(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
     item = await db.get_item_by_file_id(file_id)
-    if not item or not item.get("videos"):
+    if not _has_files(item):
         await query.edit_message_text("❌ This file is no longer available.")
         return
     try:
-        await query.edit_message_text("📤 Sending your file…")
+        many = ((item.get("videos") or []) + (item.get("srts") or [])
+                + (item.get("docs") or []))
+        await query.edit_message_text(
+            "📤 Sending your files…" if len(many) > 1 else "📤 Sending your file…")
     except Exception:
         pass
     await send_item(context.bot, query.from_user.id, item, int(index))
@@ -899,6 +930,15 @@ def build_bot2() -> Application:
     # v4.7: /broadcast (Bot 2 audience) + /checkram
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("checkram", cmd_checkram))
+    # v4.9.31: force-sub ADMIN SURFACE on Bot 2. The same three coroutines
+    # Bot 1 uses — one shared settings/category document, so either bot
+    # configures one list. Imported lazily (bot1_admin is a big module that
+    # imports bot1 lazily itself) and never forked.
+    from bot1_admin import (cmd_forcesublist, cmd_forcesubremove,
+                            cmd_setforcesub)
+    app.add_handler(CommandHandler("setforcesub", cmd_setforcesub))
+    app.add_handler(CommandHandler("forcesublist", cmd_forcesublist))
+    app.add_handler(CommandHandler("forcesubremove", cmd_forcesubremove))
     app.add_handler(CallbackQueryHandler(on_download, pattern=r"^dl:"))
     # v4.7: Bot 2's own force-sub gate — join requests + 'I've Joined' button
     app.add_handler(CallbackQueryHandler(on_checksub2, pattern=r"^sub2:"))

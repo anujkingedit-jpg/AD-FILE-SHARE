@@ -3,10 +3,11 @@
 The Bot API cannot read a channel's history, so a user account session
 (SESSION_USER) is used to walk the Database Channel from oldest to newest.
 Everything it sees is written to the `raw` staging collection, after which
-db.rebuild_items() groups messages into items (cover -> videos -> srt).
+db.rebuild_items() groups messages into items (cover -> videos -> srt -> docs).
 """
 import logging
 import asyncio
+import os
 
 _scan_lock = asyncio.Lock()
 
@@ -14,6 +15,38 @@ import config
 import db
 
 log = logging.getLogger("scanner")
+
+# v4.9.31: a document that is neither an image nor a video is delivered to
+# the user as a FILE. Only real subtitles stay "srt"; before this every PDF
+# (and every zip/epub/docx) was stored as a subtitle, so a cover + PDF post
+# had no videos and the delivery gate refused it.
+SRT_EXTS = {".srt"}
+SRT_MIMES = {"application/x-subrip", "application/x-subrip-rip",
+             "text/srt", "application/srt"}
+def _doc_name(doc):
+    return (getattr(doc, "file_name", None)
+            or getattr(doc, "name", None) or "").strip()
+
+
+def _is_srt(doc, mime):
+    """A subtitle: the .srt extension decides. With no file name at all,
+    text/plain keeps its historical meaning (a subtitle stream)."""
+    name = _doc_name(doc).lower()
+    if name:
+        return os.path.splitext(name)[1] in SRT_EXTS
+    return mime in SRT_MIMES or mime in ("text/plain", "")
+
+
+def _doc_kind(doc, mime):
+    """'srt' for a subtitle, 'doc' for every other file (PDF, zip, epub...).
+
+    Extension first (a provider may send application/octet-stream), then
+    mime, then a known-name whitelist; anything unknown is still a file —
+    never silently a subtitle.
+    """
+    if _is_srt(doc, mime):
+        return "srt"
+    return "doc"
 
 
 def classify_message(msg):
@@ -31,7 +64,7 @@ def classify_message(msg):
         # msg.video — without this they were misread as subtitles and dropped.
         if mime.startswith("video/"):
             return "video"
-        return "srt"
+        return _doc_kind(doc, mime)
     if getattr(msg, "animation", None):
         return "video"
     return None
@@ -50,7 +83,7 @@ def classify_from_botapi(msg):
             return "cover"
         if mime.startswith("video/"):
             return "video"
-        return "srt"
+        return _doc_kind(doc, mime)
     if getattr(msg, "animation", None) is not None:
         return "video"
     return None
@@ -105,11 +138,15 @@ async def _scan_channel(channel_id, category=None, progress=None):
             scanned += kind != 'skip'
             if len(batch) == 100:
                 await root_index.stage(batch, category, ranks=ranks)
+                # v4.9.31: repair documents that earlier versions stored as
+                # subtitles (old ranks never overwrite the live rows above).
+                await root_index.reclassify_docs(batch, category)
                 batch, ranks = [], []
                 if progress:
                     await progress(scanned)
         if batch:
             await root_index.stage(batch, category, ranks=ranks)
+            await root_index.reclassify_docs(batch, category)
         # A historical read reaching today's tail does NOT prove the upload
         # of its final cover is finished. Only next-cover or owner seal does.
         async with root_index.category_lock(category):

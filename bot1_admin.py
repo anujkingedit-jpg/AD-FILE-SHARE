@@ -568,6 +568,309 @@ async def _sync_ref_hosts():
         pass
 
 
+# ── v4.9.31: GUIDED SHORTENER ADD (/addshortener) ─────────────
+# Almost every provider in the wild speaks ONE family format:
+#   GET https://<domain>/api?api=<key>&url=<url>&format=text
+# so a domain + a key is all an admin should have to type. No provider
+# allowlist: any host that answers the family format is accepted.
+_SHORT_WIZARD = {}
+
+_SHORT_DOMAIN_PROMPT = (
+    "🔗 <b>Add a shortener</b> — step 1 of 2\n\n"
+    "Send the shortener's <b>domain</b>. Both forms work:\n"
+    "  • <code>vplink.in</code>\n"
+    "  • <code>https://arolinks.com/api</code>\n\n"
+    "We test the provider with a disposable link first.\n"
+    "/cancel to stop.")
+
+
+def _short_cancel_kb():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✖️ Cancel", callback_data="sw:cancel")]])
+
+
+def _short_retry_kb():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🔁 Try again", callback_data="sw:retry"),
+        InlineKeyboardButton("✖️ Cancel", callback_data="sw:cancel")]])
+
+
+def _normalise_shortener_domain(raw):
+    """'vplink.in' / 'https://vplink.in' / 'https://host/api' ->
+    (host, api_base). Raises ValueError with a clear, admin-readable reason.
+    """
+    import re as _re
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Send a domain, for example vplink.in")
+    if any(ch.isspace() for ch in text):
+        raise ValueError("A domain cannot contain spaces.")
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        if scheme.lower() not in ("http", "https"):
+            raise ValueError("Only http:// or https:// addresses work.")
+    else:
+        rest = text
+    rest = rest.split("#", 1)[0].split("?", 1)[0].strip()
+    if not rest or rest.startswith("/"):
+        raise ValueError("That is not a domain — try vplink.in")
+    if "@" in rest:
+        raise ValueError("Send the domain only, not a login (no @ or password).")
+    authority, _, path = rest.partition("/")
+    if ":" in authority:
+        raise ValueError("Ports are not supported — send just the domain.")
+    host = authority.strip().strip(".").lower()
+    if not host:
+        raise ValueError("That is not a domain — try vplink.in")
+    if _re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+        raise ValueError("That is an IP address. Send the shortener's domain instead.")
+    if "." not in host:
+        raise ValueError("That does not look like a domain (missing a dot).")
+    if not _re.fullmatch(r"[a-z0-9.-]+", host) or ".." in host:
+        raise ValueError("That does not look like a domain.")
+    if not _re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host):
+        raise ValueError("That does not look like a domain.")
+    tld = host.rsplit(".", 1)[-1]
+    if len(tld) < 2 or not tld.isalpha():
+        raise ValueError("That does not look like a domain (bad ending).")
+    path = path.strip("/")
+    if not path:
+        api_base = f"https://{host}/api"
+    else:
+        api_base = f"https://{host}/{path}"
+        if not api_base.lower().endswith("/api"):
+            # A custom path is kept, but the test decides whether it is an API.
+            pass
+    return host, api_base
+
+
+def _site_from_host(host):
+    import re as _re
+    base = host[4:] if host.startswith("www.") else host
+    label = base.split(".")[0]
+    site = _re.sub(r"[^a-z0-9_]", "", label.lower())
+    return site or "shortener"
+
+
+def _short_start(update, context, raw_domain=None):
+    uid = update.effective_user.id
+    if uid in _WIZARD:
+        # One free-text wizard at a time: the pipeline wizard's answers match
+        # an earlier handler and would swallow the shortener's replies.
+        return update.message.reply_text(
+            "⚠️ A pipeline wizard is open. Finish it or send /cancel first, "
+            "then run /addshortener again.")
+    _SHORT_WIZARD[uid] = {"step": "domain", "host": None, "base": None,
+                          "key": None, "site": None}
+    text = _SHORT_DOMAIN_PROMPT
+    if raw_domain:
+        try:
+            host, base = _normalise_shortener_domain(raw_domain)
+        except ValueError as exc:
+            text = f"⚠️ {_h(str(exc))}\n\n{_SHORT_DOMAIN_PROMPT}"
+        else:
+            _SHORT_WIZARD[uid].update(host=host, base=base,
+                                     site=_site_from_host(host), step="key")
+            text = _short_key_prompt(host)
+    return update.message.reply_text(text, parse_mode="HTML",
+                                     reply_markup=_short_cancel_kb())
+
+
+def _short_key_prompt(host):
+    return (f"2/2 · Send the <b>API key</b> for <code>{_h(host)}</code>.\n\n"
+            "It is stored in the database and never logged; only its first "
+            "and last 4 characters are ever shown.\n"
+            "We test it right away with a disposable link — nothing is saved "
+            "unless the test passes.\n/cancel to stop.")
+
+
+async def _short_try_save(update, context, session):
+    """Run the live test, then save. Always replies and clears the wizard."""
+    import shortener as _sh
+    uid = update.effective_user.id
+    chat_id = update.effective_chat.id if update.effective_chat else uid
+    await context.bot.send_message(chat_id, "⏳ Testing your provider…")
+    result = await _sh.probe(session["base"], session["key"])
+    state = result.get("state")
+    if state != "ok":
+        session["step"] = "key"
+        tips = {
+            "provider_error": "The provider rejected the test call.",
+            "not_family": ("This domain does not look like a shortener API — "
+                           "it answered with a page, not a link."),
+            "timeout": "The provider did not answer in time.",
+            "unreachable": "The provider could not be reached.",
+            "http_error": "The provider answered with an error.",
+        }.get(state, "The test failed.")
+        detail = result.get("message") or ""
+        reason = f"{tips}\n{_h(detail)}" if detail else tips
+        hint = ""
+        if state == "not_family" and not session["base"].endswith("/api"):
+            hint = (f"\n\nTip: the usual base is "
+                    f"<code>https://{_h(session['host'])}/api</code>. "
+                    "Send <code>/addshortener</code> and give just the domain "
+                    "to try that.")
+        await update.message.reply_text(
+            f"❌ Test failed — nothing was saved.\n\n{reason}{hint}\n\n"
+            "Send the API key again to retry, "
+            "<code>/addshortener</code> to change the domain, or /cancel.",
+            parse_mode="HTML", reply_markup=_short_retry_kb())
+        return
+    try:
+        doc = await db.add_shortener(session["site"], session["base"],
+                                     session["key"])
+    except ValueError:
+        _SHORT_WIZARD.pop(uid, None)
+        await update.message.reply_text(
+            "❌ Could not save: that name is not allowed. "
+            "Use letters, numbers and _ only — try /addshortener again.")
+        return
+    _SHORT_WIZARD.pop(uid, None)
+    if not doc:
+        existing = await db.get_shortener(session["site"]) or {}
+        await update.message.reply_text(
+            f"⚠️ '<b>{_h(session['site'])}</b>' already exists with base "
+            f"<code>{_h(existing.get('api_base') or '?')}</code>.\n"
+            f"Nothing was saved. Remove it first with "
+            f"<code>/shortenerapi remove {_h(session['site'])}</code>, "
+            "then run /addshortener again.")
+        return
+    await update.message.reply_text(
+        "✅ <b>Shortener added</b>\n\n"
+        f"Site: <b>{_h(doc['site'])}</b>\n"
+        f"Base: <code>{_h(doc['api_base'])}</code>\n"
+        f"Key: <code>{_h(_mask_key(doc['api_key']))}</code>\n"
+        "Live test: ✅ the provider returned a working short link\n\n"
+        "It is in the rotation now — <code>/shortenerapi</code> lists it, "
+        "and every Download tap can use it.",
+        parse_mode="HTML")
+    await _sync_ref_hosts()
+
+
+@admin_only
+async def cmd_addshortener(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/addshortener [domain] — guided shortener setup (domain -> key ->
+    live test -> save). No provider allowlist: if the host answers the family
+    format (GET <base>?api=&url=&format=text) it is accepted."""
+    args = [a for a in (context.args or []) if a]
+    return await _short_start(update, context, args[0] if args else None)
+
+
+async def shortener_wizard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Free-text answers for /addshortener (domain, key, retry name).
+
+    Registered at group=1 with its own active-session filter and WITHOUT
+    ~filters.COMMAND, so /cancel reaches it; no other text is swallowed.
+    """
+    user = update.effective_user
+    if not user:
+        return
+    session = _SHORT_WIZARD.get(user.id)
+    if not session:
+        return
+    from utils import is_admin
+    if not await is_admin(user.id):
+        _SHORT_WIZARD.pop(user.id, None)
+        return
+    text = (update.message.text or "").strip()
+    if text.lower() in ("/cancel", "cancel", "/stop"):
+        _SHORT_WIZARD.pop(user.id, None)
+        await update.message.reply_text("✖️ Shortener setup cancelled — nothing was saved.")
+        return
+
+    step = session.get("step")
+    if step == "domain":
+        try:
+            host, base = _normalise_shortener_domain(text)
+        except ValueError as exc:
+            await update.message.reply_text(
+                f"⚠️ {_h(str(exc))}\n\n{_SHORT_DOMAIN_PROMPT}",
+                parse_mode="HTML", reply_markup=_short_cancel_kb())
+            return
+        session.update(host=host, base=base, site=_site_from_host(host),
+                       step="key")
+        await update.message.reply_text(_short_key_prompt(host),
+                                        parse_mode="HTML",
+                                        reply_markup=_short_cancel_kb())
+        return
+
+    if step == "key":
+        key = text.strip()
+        if len(key) < 6 or any(ch.isspace() for ch in key):
+            await update.message.reply_text(
+                "⚠️ That does not look like an API key. Send the key exactly "
+                "as the provider showed it (no spaces).\n/cancel to stop.")
+            return
+        # Do not leave the key in the chat history if we may delete it.
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        session["key"] = key
+        clash = await db.get_shortener(session["site"])
+        if clash:
+            session["step"] = "name"
+            await update.message.reply_text(
+                f"⚠️ A shortener named '<b>{_h(session['site'])}</b>' already "
+                f"exists (base <code>{_h(clash.get('api_base') or '?')}</code>)."
+                "\n\nSend a different name for this provider "
+                "(letters, numbers and _ only), or /cancel.",
+                parse_mode="HTML", reply_markup=_short_cancel_kb())
+            return
+        await _short_try_save(update, context, session)
+        return
+
+    if step == "name":
+        import re as _re
+        name = text.strip().lower()
+        if not _re.fullmatch(r"[a-z0-9_]{1,32}", name):
+            await update.message.reply_text(
+                "⚠️ Use letters, numbers and _ only (max 32), or /cancel.")
+            return
+        if await db.get_shortener(name):
+            await update.message.reply_text(
+                f"⚠️ '<b>{_h(name)}</b>' is also taken. Send another name, "
+                "or /cancel.", parse_mode="HTML")
+            return
+        session["site"] = name
+        await _short_try_save(update, context, session)
+        return
+
+
+async def on_shortener_wizard_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """🔁 Try again / ✖️ Cancel buttons of the shortener wizard."""
+    query = update.callback_query
+    data = query.data or ""
+    uid = query.from_user.id
+    await query.answer()
+    if data == "sw:cancel":
+        _SHORT_WIZARD.pop(uid, None)
+        try:
+            await query.edit_message_text("✖️ Shortener setup cancelled — nothing was saved.")
+        except Exception:
+            pass
+        return
+    if data == "sw:retry":
+        session = _SHORT_WIZARD.get(uid)
+        if not session:
+            try:
+                await query.edit_message_text(
+                    "This setup has expired. Start again with /addshortener.")
+            except Exception:
+                pass
+            return
+        session["step"] = "key"
+        try:
+            await query.edit_message_text(
+                _short_key_prompt(session.get("host") or "the provider"),
+                parse_mode="HTML", reply_markup=_short_cancel_kb())
+        except Exception:
+            await context.bot.send_message(uid, _short_key_prompt(session.get("host") or "the provider"),
+                                           parse_mode="HTML",
+                                           reply_markup=_short_cancel_kb())
+        return
+
+
 @admin_only
 async def cmd_shortenerapi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/shortenerapi — multi-shortener round-robin dashboard (v3.2).
@@ -584,10 +887,14 @@ async def cmd_shortenerapi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sub = args[0].lower() if args else ""
 
     if sub == "add":
+        if len(args) == 1:
+            # v4.9.31: no arguments -> the guided wizard (domain, key, test).
+            return await _short_start(update, context)
         if len(args) < 4 or not args[2].startswith(("http://", "https://")):
             await update.message.reply_text(
                 "Usage: /shortenerapi add <site> <api_base> <api_key>\n"
-                "Example: /shortenerapi add gplink https://gplinks.in/api abc123key")
+                "Example: /shortenerapi add gplink https://gplinks.in/api abc123key\n"
+                "Easier: /addshortener — guided, tests the key for you.")
             return
         try:
             doc = await db.add_shortener(args[1], args[2], args[3])
@@ -2812,6 +3119,7 @@ COMMANDS = {
     "flushindex": cmd_flushindex,
     "shortener": cmd_shortener,
     "shortenerapi": cmd_shortenerapi,
+    "addshortener": cmd_addshortener,
     "linkguard": cmd_linkguard,
     "setverifytime": cmd_setverifytime,
     "settokenttl": cmd_settokenttl,

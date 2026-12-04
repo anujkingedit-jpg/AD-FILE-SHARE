@@ -134,7 +134,8 @@ async def stage(entries, category, *, ranks=None):
             mid = int(entry['message_id'])
             q = {'category': cat, 'message_id': mid, '$or': [
                 {'_source_rank': {'$exists': False}}, {'_source_rank': {'$lt': rank}}]}
-            fields = {k: entry[k] for k in ('message_id', 'kind', 'caption', 'file_id') if k in entry}
+            fields = {k: entry[k] for k in ('message_id', 'kind', 'caption',
+                                            'file_id', 'file_name') if k in entry}
             fields.update(category=cat, _source_rank=rank, _ingest_seq=seq,
                           index_pending=True, _job_notified=False)
             operations.append(UpdateOne(q, {'$set': fields}, upsert=True))
@@ -155,6 +156,38 @@ async def stage(entries, category, *, ranks=None):
         return changed
 
 
+async def reclassify_docs(entries, category):
+    """v4.9.31: a history re-scan repairs documents indexed as subtitles.
+
+    A document was stored as "srt" by every earlier version, and a scan
+    stages OLDER ranks than the live rows already in `raw`, so the normal
+    guarded upsert keeps the stale kind. Rewriting srt -> doc is safe: the
+    kind is a pure function of the source message, and only a row the scanner
+    now calls a document is touched. Returns how many rows were corrected.
+    """
+    cat = db._norm_key(category)
+    docs = [e for e in entries if e.get('kind') == 'doc' and 'message_id' in e]
+    if not docs:
+        return 0
+    seq = await sequence()
+    fixed_min, fixed = None, 0
+    for e in docs:
+        update = {'kind': 'doc', 'index_pending': True, '_job_notified': False,
+                  '_ingest_seq': seq}
+        update['caption'] = e.get('caption') or ''
+        if e.get('file_name'):
+            update['file_name'] = e['file_name']
+        mid = int(e['message_id'])
+        res = await db._db.raw.update_one(
+            {'category': cat, 'message_id': mid, 'kind': 'srt'}, {'$set': update})
+        if res.modified_count:
+            fixed += 1
+            fixed_min = mid if fixed_min is None else min(fixed_min, mid)
+    if fixed_min is not None:
+        await notify(cat, fixed_min, seq)
+    return fixed
+
+
 async def stage_message(message, update_id=0):
     import scanner
     cat = await db.category_for_db_channel(message.chat_id)
@@ -169,6 +202,10 @@ async def stage_message(message, update_id=0):
     entry = {'message_id': message.message_id, 'kind': kind, 'caption': message.caption or ''}
     if kind == 'cover' and message.photo:
         entry['file_id'] = message.photo[-1].file_id
+    if kind == 'doc' and getattr(message, 'document', None) is not None:
+        _name = getattr(message.document, 'file_name', None)
+        if _name:
+            entry['file_name'] = _name
     date = getattr(message, 'edit_date', None) or getattr(message, 'date', None)
     epoch = date.timestamp() if date else 0
     await stage([entry], category, ranks=[source_rank(epoch, update_id, True)])
@@ -240,7 +277,8 @@ async def commit(item, category, fence):
     posted flags, counters, tokens and all unrelated fields remain untouched.
     """
     cat = db._norm_key(category)
-    fields = {k: item[k] for k in ('cover_message_id', 'cover_file_id', 'caption', 'videos', 'srts')}
+    fields = {k: item[k] for k in ('cover_message_id', 'cover_file_id', 'caption',
+                                  'videos', 'srts', 'docs') if k in item}
     fields.update(_index_fence=fence, index_complete=True, indexed_at=db.now())
     q = {'category': cat, 'db_message_id': item['db_message_id'], '$or': [
         {'_index_fence': {'$exists': False}}, {'_index_fence': {'$lte': fence}}]}

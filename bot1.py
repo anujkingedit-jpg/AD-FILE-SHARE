@@ -587,11 +587,31 @@ def _btn(text, url, color=None):
     return InlineKeyboardButton(text, url=url, api_kwargs=ak)
 
 
-def build_post_markup(link, post_no, extra_buttons):
+def _doc_badge(item):
+    """v4.9.31: short, human label for the documents a post also delivers.
+    Empty when the item carries no document, so a video-only post is
+    byte-identical to before."""
+    docs = (item or {}).get("docs") or []
+    if not docs:
+        return ""
+    names = [str(d.get("file_name") or "").strip() for d in docs]
+    names = [n for n in names if n]
+    if len(docs) == 1 and names:
+        name = names[0]
+        if len(name) > 24:
+            name = name[:21].rstrip() + "…"
+        return f" 📄 {name}"
+    if names and all(n.lower().endswith(".pdf") for n in names):
+        return " 📄 PDF"
+    return " 📄 Files"
+
+
+def build_post_markup(link, post_no, extra_buttons, badge=""):
     """Channel-post keyboard (v4.0): row 1 is always the GREEN, full-width
     Download button; /addbutton extras follow TWO per row (a single extra
-    takes the whole row). Pure -> unit-tested in test_all.py."""
-    rows = [[_btn(f"#{post_no} 𝗗𝗼𝘄𝗻𝗹𝗼𝗮𝗱", link, "success")]]
+    takes the whole row). Pure -> unit-tested in test_all.py.
+    v4.9.31: `badge` appends the document hint ("📄 notes.pdf")."""
+    rows = [[_btn(f"#{post_no} 𝗗𝗼𝘄𝗻𝗹𝗼𝗮𝗱{badge}", link, "success")]]
     extras = list(extra_buttons or [])
     for i in range(0, len(extras), 2):
         rows.append([_btn(b["label"], b["url"], b.get("color"))
@@ -662,8 +682,13 @@ async def _post_cover(bot, post_channel, db_channel, item, markup, styled=False)
     (items scanned before this upgrade), or the caption exceeds the photo
     caption limit — so posting NEVER breaks."""
     cover_id = item.get("cover_message_id")
-    if not cover_id and item.get("videos"):
-        cover_id = item["videos"][0]["db_message_id"]
+    if not cover_id:
+        # v4.9.31: a coverless item may be a video, a subtitle or a document.
+        for _key in ("videos", "docs", "srts"):
+            _first = (item.get(_key) or [{}])[0]
+            if _first.get("db_message_id"):
+                cover_id = _first["db_message_id"]
+                break
     caption = (item.get("caption") or "").strip()
     _s_cc = await db.get_settings()
     _cc_html = _s_cc.get("cover_caption_extra_html")
@@ -755,8 +780,14 @@ async def do_post(bot, category=None, _depth=0):
         return None
 
     cover_id = item.get("cover_message_id")
-    if not cover_id and item.get("videos"):
-        cover_id = item["videos"][0]["db_message_id"]
+    if not cover_id:
+        # v4.9.31: cover + PDF, or a document-only item: still post something
+        # so the Download button exists (videos -> docs -> srts).
+        for _key in ("videos", "docs", "srts"):
+            _first = (item.get(_key) or [{}])[0]
+            if _first.get("db_message_id"):
+                cover_id = _first["db_message_id"]
+                break
     if not cover_id:
         await db.mark_posted(item["db_message_id"], category=category)
         return None
@@ -765,7 +796,8 @@ async def do_post(bot, category=None, _depth=0):
     post_no = await db.count_posted(category) + 1
     # v4.0: green full-width Download button + any global /addbutton extras.
     settings = await db.get_settings()
-    markup = build_post_markup(link, post_no, settings.get("post_buttons") or [])
+    markup = build_post_markup(link, post_no, settings.get("post_buttons") or [],
+                               badge=_doc_badge(item))
     try:
         # Channel posts are NEVER protected - /protect only applies to the
         # files Bot 2 delivers to users. styled=True attaches the button
@@ -1342,12 +1374,26 @@ def build_bot1() -> Application:
             u = getattr(update, "effective_user", None)
             return bool(u and u.id in bot1_admin._WIZARD)
 
+    # v4.9.31: /addshortener answers. This filter deliberately does NOT
+    # exclude commands so a typed /cancel reaches the wizard; it is active
+    # only for the one admin with an open shortener wizard.
+    class _ShortWizardFilter(filters.UpdateFilter):
+        name = "shortener_wizard"
+        def filter(self, update):
+            u = getattr(update, "effective_user", None)
+            return bool(u and u.id in bot1_admin._SHORT_WIZARD)
+
     app.add_handler(MessageHandler(
         filters.TEXT & ~filters.COMMAND & _BroadcastPendingFilter(),
         broadcast_pending_reply), group=1)
     app.add_handler(MessageHandler(
         filters.TEXT & ~filters.COMMAND & _WizardActiveFilter(),
         wizard_message_handler), group=1)
+    app.add_handler(MessageHandler(
+        filters.TEXT & _ShortWizardFilter(),
+        bot1_admin.shortener_wizard_handler), group=1)
+    app.add_handler(CallbackQueryHandler(
+        bot1_admin.on_shortener_wizard_action, pattern=r"^sw:"))
     schedule_broadcast_sweeper(app)
     return app
 

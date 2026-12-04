@@ -21,6 +21,7 @@ categories    : { key, label, enabled, db_channel_id, post_channel_id,
                   protect_content, auto_delete_minutes, created_at, updated_at }
 files         : { file_id (category-prefixed, globally unique), category,
                   db_message_id, cover_message_id, caption, videos[], srts[],
+                  docs[],
                   posted, created_at, posted_at, post_message_id }
 tokens        : { token, user_id, file_id, kind, expires_at, used, created_at }
 settings      : { _id: 'global', ... }   single doc (global-only knobs)
@@ -122,7 +123,9 @@ DEFAULT_CATEGORY = {
 CATEGORY_EDITABLE = {
     "db_channel_id", "post_channel_id", "post_main_channel_id", "post_tag",
     "post_time", "post_times",                 # v4.9.10
-    "force_sub_channel_id", "protect_content",
+    # v4.9.31: the PLURAL list was missing from this allowlist, so
+    # /setforcesub <id> <category> reported success and saved nothing.
+    "force_sub_channel_id", "force_sub_channel_ids", "protect_content",
     "auto_delete_minutes", "with_file_message", "label", "enabled",
 }
 
@@ -681,9 +684,10 @@ async def all_raw(category=None):
 def group_items(raw: list, category=None):
     """Group raw messages into items.
 
-    DB-channel layout: cover post (photo) -> 1-2 videos -> optional .srt.
-    Every 'cover' starts a new item; videos/srts attach to the current item.
-    Items are ordered by message id, which is naturally sequential.
+    DB-channel layout: cover post (photo) -> 1-2 videos -> optional .srt
+    -> optional documents (PDF/zip/epub...). Every 'cover' starts a new
+    item; videos/srts/docs attach to the current item. Items are ordered by
+    message id, which is naturally sequential.
     """
     cat = _norm_key(category)
     items, current = [], None
@@ -694,7 +698,7 @@ def group_items(raw: list, category=None):
                        "cover_message_id": m["message_id"],
                        "cover_file_id": m.get("file_id"),
                        "caption": m.get("caption") or "",
-                       "videos": [], "srts": []}
+                       "videos": [], "srts": [], "docs": []}
             items.append(current)
         elif kind == "video":
             if current is None:
@@ -702,7 +706,7 @@ def group_items(raw: list, category=None):
                            "cover_message_id": None,
                            "cover_file_id": None,
                            "caption": m.get("caption") or "",
-                           "videos": [], "srts": []}
+                           "videos": [], "srts": [], "docs": []}
                 items.append(current)
             current["videos"].append(
                 {"db_message_id": m["message_id"], "caption": m.get("caption") or ""}
@@ -711,6 +715,15 @@ def group_items(raw: list, category=None):
             current["srts"].append(
                 {"db_message_id": m["message_id"], "caption": m.get("caption") or ""}
             )
+        elif kind == "doc" and current is not None:
+            # v4.9.31: files (PDF etc.) are delivered AFTER the videos and
+            # subtitles, exactly like a video: same protect_content, same
+            # auto-delete queueing. No current item -> dropped, like an srt.
+            entry = {"db_message_id": m["message_id"],
+                     "caption": m.get("caption") or ""}
+            if m.get("file_name"):
+                entry["file_name"] = m["file_name"]
+            current["docs"].append(entry)
     if cat:
         for it in items:
             it["category"] = cat

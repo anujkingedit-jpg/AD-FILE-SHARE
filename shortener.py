@@ -144,6 +144,109 @@ async def test_key(base: str, key: str):
     return await _shorten_with(base, key, "https://example.com/self-test")
 
 
+SELF_TEST_URL = "https://example.com/self-test"
+
+
+def _provider_message(data, key):
+    """The provider's own error text, safe to show to an admin.
+
+    Never returns a raw body/exception (either can contain the key), and the
+    key itself is removed if a provider echoes it back.
+    """
+    if not isinstance(data, dict):
+        return ""
+    for field in ("message", "msg", "error", "detail"):
+        value = data.get(field)
+        if isinstance(value, dict):
+            value = value.get("message") or value.get("msg")
+        if isinstance(value, str) and value.strip():
+            text = " ".join(value.strip().split())[:200]
+            if key:
+                text = text.replace(key, "[key]")
+            return text
+    return ""
+
+
+def _classify_body(resp, long_url, key):
+    """Map a 2xx family-API response to the same meaning `_shorten_with`
+    already applies. Returns (state, url, provider_message)."""
+    try:
+        data = resp.json()
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        if str(data.get("status", "")).lower() in ("error", "failed", "fail"):
+            return "provider_error", None, _provider_message(data, key)
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
+        for field in ("shortenedUrl", "shortened_url", "shortUrl",
+                      "short_url", "shorturl"):
+            value = _http_url(payload.get(field))
+            if value:
+                return ("ok", value, "") if value != long_url else ("not_family", None, "")
+        return "not_family", None, ""
+    if isinstance(data, str):
+        value = _http_url(data)
+        if value and value != long_url:
+            return "ok", value, ""
+        return "not_family", None, ""
+    text = (resp.text or "").strip()
+    value = _http_url(text)
+    if value and value != long_url:
+        return "ok", value, ""
+    return "not_family", None, ""
+
+
+async def probe(base: str, key: str, long_url: str = SELF_TEST_URL):
+    """One live call, CLASSIFIED, for the guided /addshortener wizard.
+
+    Returns {"state", "url", "message"} where state is one of:
+      ok             — the provider returned a usable short link
+      provider_error — a family-format error payload (invalid token ...)
+      not_family     — HTML landing page / empty / nonsense (not an API)
+      timeout        — no answer inside the transport deadline
+      unreachable    — DNS/TLS/connection failure
+      http_error     — the provider answered with an HTTP error status
+    The key is never logged and never returned.
+    """
+    try:
+        host = urlsplit(base).hostname or "the provider"
+    except ValueError:
+        host = "the provider"
+    params = {"api": key, "url": long_url, "format": "text"}
+    try:
+        resp = await outbound.request("GET", base, params=params,
+                                      timeout=outbound.TIMEOUT)
+    except (httpx.TimeoutException, asyncio.TimeoutError):
+        _warn("probe host=%s error=Timeout", host)
+        return {"state": "timeout", "url": None,
+                "message": f"{host} did not answer in time."}
+    except httpx.TransportError as exc:
+        _warn("probe host=%s error=%s", host, type(exc).__name__)
+        return {"state": "unreachable", "url": None,
+                "message": f"Could not reach {host}."}
+    except Exception as exc:
+        _warn("probe host=%s error=%s", host, type(exc).__name__)
+        return {"state": "unreachable", "url": None,
+                "message": f"Could not reach {host}."}
+
+    status = resp.status_code
+    if status == 405:
+        return {"state": "not_family", "url": None,
+                "message": ("That address answered 405 Method Not Allowed — "
+                            "it is a POST API, not the family GET format.")}
+    if status == 429:
+        return {"state": "http_error", "url": None,
+                "message": "The provider rate-limited the test (HTTP 429). Try again shortly."}
+    if status >= 500:
+        return {"state": "http_error", "url": None,
+                "message": f"The provider is having trouble (HTTP {status}). Try again shortly."}
+    if not 200 <= status < 300:
+        return {"state": "http_error", "url": None,
+                "message": f"The provider answered HTTP {status}."}
+    state, url, message = _classify_body(resp, long_url, key)
+    return {"state": state, "url": url, "message": message}
+
+
 async def _shorten_all(long_url: str, user_id=None, with_status=False):
     """Shorten via the ACTIVE providers WITH FAILOVER (v4.1).
 
