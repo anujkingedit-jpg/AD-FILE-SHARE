@@ -32,6 +32,7 @@ import force_sub
 import scanner
 import shortener
 import linkguard
+import watermarks
 from bot1_admin import COMMANDS as ADMIN_COMMANDS
 from utils import is_admin
 
@@ -667,6 +668,167 @@ def _clean_kwargs(kwargs):
             kwargs.pop(key)
 
 
+# ══════════════════════════════════════════════════════════════
+#  v5.0: CUSTOM COVER WATERMARKS (owner only, HIDDEN)
+# ══════════════════════════════════════════════════════════════
+# /setcustomwatermarks + /listcustomwatermarks are deliberately NOT in
+# COMMANDS: they must never appear in set_my_commands, /help or the admin menu,
+# and anyone who is not an admin gets no answer at all. They ARE registered in
+# build_bot1 (like /addsticker) so the commands work when typed.
+async def _download_telegram_file(bot, file_id):
+    """Bytes of a Telegram file, or None (never raises)."""
+    if not file_id:
+        return None
+    try:
+        handle = await bot.get_file(file_id)
+        return bytes(await handle.download_as_bytearray())
+    except Exception as exc:
+        log.warning("v5.0: download failed for %s: %s",
+                    str(file_id)[:28], type(exc).__name__)
+        return None
+
+
+async def _db_channel_for_item(item):
+    """The Database Channel that physically holds this item's media."""
+    cat_key = (item or {}).get("category")
+    if cat_key:
+        cat = await db.get_category(cat_key)
+        if cat and cat.get("db_channel_id"):
+            return cat["db_channel_id"]
+    return (await db.get_settings()).get("db_channel_id")
+
+
+def _owner_chat_id():
+    """A chat Bot 1 may copy a cover into to get a file_id of its own."""
+    return config.ADMIN_IDS[0] if config.ADMIN_IDS else None
+
+
+async def _cover_source_bytes(bot, item, chat_id=None):
+    """Raw bytes of an item's cover image.
+
+    Tries the file_id captured at scan/index time, then Bot 1's own cached
+    copy, and finally copies the cover ONCE into the owner's chat to obtain a
+    file_id Bot 1 can download (file_ids are bot specific).
+    """
+    cover_id = (item or {}).get("cover_message_id") or (item or {}).get(
+        "db_message_id")
+    data = await _download_telegram_file(bot, (item or {}).get("cover_file_id"))
+    if data:
+        return data
+    if not cover_id:
+        return None
+    owned = await db.cover_source_get(cover_id)
+    data = await _download_telegram_file(bot, owned)
+    if data:
+        return data
+    target = chat_id or _owner_chat_id()
+    channel = await _db_channel_for_item(item)
+    if not target or not channel:
+        return None
+    try:
+        copied = await bot.copy_message(chat_id=target,
+                                        from_chat_id=channel,
+                                        message_id=cover_id)
+    except Exception as exc:
+        log.warning("v5.0: cover %s copy for a Bot 1 file_id failed: %s",
+                    cover_id, type(exc).__name__)
+        return None
+    photos = getattr(copied, "photo", None) or []
+    if not photos:
+        return None
+    file_id = photos[-1].file_id
+    await db.cover_source_put(cover_id, file_id)
+    return await _download_telegram_file(bot, file_id)
+
+
+async def _render_cover(bot, item, mark, cover_id):
+    """Composite one watermark onto the item's cover; PNG/JPEG bytes or None."""
+    base = await _cover_source_bytes(bot, item)
+    if not base:
+        return None
+    mark_image = await _download_telegram_file(bot, (mark or {}).get("file_id"))
+    if not mark_image:
+        return None
+    try:
+        return watermarks.render(base, mark_image, mark.get("position_x"),
+                                 mark.get("position_y"), mark.get("size_pct"),
+                                 mark.get("opacity"))
+    except Exception as exc:
+        log.warning("v5.0: compositing cover %s failed: %s", cover_id, exc)
+        return None
+
+
+async def _send_rendered_cover(bot, post_channel, data, caption, cap_entities,
+                               markup, styled):
+    """The posted cover, watermarked — same spoiler, caption and buttons."""
+    from io import BytesIO
+    from telegram import InputFile
+    kwargs = {"caption": caption, "caption_entities": cap_entities or None,
+              "reply_markup": markup, "has_spoiler": True}
+    _clean_kwargs(kwargs)
+    if styled:
+        kwargs["api_kwargs"] = {
+            "reply_markup": _build_styled_markup(markup).to_dict()}
+    return await bot.send_photo(
+        chat_id=post_channel,
+        photo=InputFile(BytesIO(data), filename="cover.jpg"), **kwargs)
+
+
+async def _wm_preview_source(bot, chat_id):
+    """Base image for the wizard: the LAST POSTED cover."""
+    item = await db.latest_posted_cover()
+    if not item:
+        raise watermarks.WatermarkSourceError(
+            "No posted item with a cover yet — post something first, then run "
+            "this again.")
+    data = await _cover_source_bytes(bot, item, chat_id=chat_id)
+    if not data:
+        raise watermarks.WatermarkSourceError(
+            "I could not read the last posted cover. If Bot 1 is not an admin "
+            "in the database channel, add it, or send the image to use.")
+    return data
+
+
+async def _wm_mark_bytes(bot, file_id):
+    data = await _download_telegram_file(bot, file_id)
+    if not data:
+        raise watermarks.WatermarkSourceError(
+            "I could not download that image. Send it again.")
+    return data
+
+
+bot1_wizard = watermarks.WatermarkWizard(
+    label="post watermark",
+    preview_hint="the last posted cover",
+    command="setcustomwatermarks",
+    save_mark=lambda data: db.add_watermark(db.BOT1_WATERMARKS, data),
+    list_marks=lambda: db.list_watermarks(db.BOT1_WATERMARKS),
+    get_mark=lambda mark_id: db.get_watermark(db.BOT1_WATERMARKS, mark_id),
+    delete_mark=lambda mark_id: db.delete_watermark(db.BOT1_WATERMARKS,
+                                                    mark_id),
+    preview_source=_wm_preview_source,
+    mark_bytes=_wm_mark_bytes,
+    silent_denied=True,
+)
+
+
+async def cmd_setcustomwatermarks(update: Update,
+                                  context: ContextTypes.DEFAULT_TYPE):
+    """HIDDEN owner-only wizard for channel-post cover watermarks.
+
+    Not in COMMANDS (never in the menu or /help). Each run adds one mark:
+    0 saved = the cover is posted exactly as today, 1 = it is applied, 2+ =
+    one is picked at random for every post."""
+    await bot1_wizard.start(update, context)
+
+
+async def cmd_listcustomwatermarks(update: Update,
+                                   context: ContextTypes.DEFAULT_TYPE):
+    """HIDDEN owner-only list: each mark's position/size/opacity, preview,
+    delete with confirmation."""
+    await bot1_wizard.send_list(update, context)
+
+
 async def _post_cover(bot, post_channel, db_channel, item, markup, styled=False):
     """Post the cover image BLURRED (has_spoiler) so only the IMAGE is hidden;
     the caption text stays normal.
@@ -680,7 +842,14 @@ async def _post_cover(bot, post_channel, db_channel, item, markup, styled=False)
     send_photo(has_spoiler=True). Falls back to copy_message (no spoiler, full
     caption preserved) when the cover is not a photo, its file_id is unknown
     (items scanned before this upgrade), or the caption exceeds the photo
-    caption limit — so posting NEVER breaks."""
+    caption limit — so posting NEVER breaks.
+
+    v5.0: when custom cover watermarks are saved (/setcustomwatermarks), one is
+    picked (2+ → random per post), composited onto the cover with Pillow and
+    uploaded; the resulting file_id is cached per (cover, watermark) so a
+    repeat post re-uses it instead of uploading again. ANY failure (download,
+    compositing, upload) silently falls back to the unwatermarked cover — a post
+    is never lost over a watermark."""
     cover_id = item.get("cover_message_id")
     if not cover_id:
         # v4.9.31: a coverless item may be a video, a subtitle or a document.
@@ -716,6 +885,40 @@ async def _post_cover(bot, post_channel, db_channel, item, markup, styled=False)
     photo_fid = item.get("cover_file_id")
     api_kwargs = ({"reply_markup": _build_styled_markup(markup).to_dict()}
                   if styled else None)
+    # v5.0: custom cover watermarks (0 = as is, 1 = it, 2+ = random per post).
+    # Only on the send_photo path — an item whose caption does not fit keeps the
+    # copy_message behaviour it has today.
+    if cover_id and caption and caption_text.fits_caption(caption):
+        mark = None
+        try:
+            mark = watermarks.pick(
+                await db.list_watermarks(db.BOT1_WATERMARKS))
+        except Exception as exc:
+            log.warning("v5.0: watermark list failed: %s", exc)
+        if mark is not None:
+            try:
+                cached = await db.cover_cache_get("bot1", None, cover_id,
+                                                  mark.get("id"))
+                if cached:
+                    photo_fid = cached
+                else:
+                    rendered = await _render_cover(bot, item, mark, cover_id)
+                    if rendered:
+                        msg = await _send_rendered_cover(
+                            bot, post_channel, rendered, caption, cap_entities,
+                            markup, styled)
+                        photos = getattr(msg, "photo", None) or []
+                        if photos:
+                            await db.cover_cache_put(
+                                "bot1", None, cover_id, mark.get("id"),
+                                photos[-1].file_id)
+                        return msg
+                    log.warning("v5.0: cover %s not watermarked - posting it "
+                                "unchanged", cover_id)
+            except Exception as exc:
+                log.warning("v5.0: watermark on cover %s failed (%s) - "
+                            "posting it unchanged", cover_id,
+                            type(exc).__name__)
     if photo_fid and caption and caption_text.fits_caption(caption):
         kwargs = {"caption": caption, "caption_entities": cap_entities or None,
                   "reply_markup": markup, "has_spoiler": True}
@@ -1335,6 +1538,15 @@ def build_bot1() -> Application:
     app.add_handler(CommandHandler("help", help_cmd))
     for name, func in ADMIN_COMMANDS.items():
         app.add_handler(CommandHandler(name, func))
+    # v5.0: HIDDEN cover-watermark commands. Registered here on purpose (like
+    # /addsticker) and NOT in COMMANDS, so they never reach set_my_commands,
+    # /help or the admin menu. Non-admins get no answer at all.
+    app.add_handler(CommandHandler("setcustomwatermarks",
+                                   cmd_setcustomwatermarks))
+    app.add_handler(CommandHandler("listcustomwatermarks",
+                                   cmd_listcustomwatermarks))
+    app.add_handler(CallbackQueryHandler(bot1_wizard.on_callback,
+                                         pattern=r"^wm:"))
     app.add_handler(CallbackQueryHandler(on_checksub, pattern=r"^checksub:"))
     # v4.4: /browse command + genre menu callbacks (registered BEFORE the
     # catch-all text handlers; own 'menu:' namespace, never collides)
@@ -1350,6 +1562,21 @@ def build_bot1() -> Application:
     # AFTER nothing (same group as catch-all text below) and, worse, swallowed
     # every non-command message silently — the forwarded sticker never got a
     # reply and was never saved. Now: dedicated later group, stickers only.
+    # v5.0: the HIDDEN watermark wizard's media/text answers run in group 1 and
+    # MUST be registered before sticker_intake: that handler's filter matches
+    # EVERY sticker and PTB runs only the first matching handler per group.
+    class _WMWizardActiveFilter(filters.UpdateFilter):
+        name = "bot1_watermark_active"
+
+        def filter(self, update):
+            user = getattr(update, "effective_user", None)
+            return bool(user and bot1_wizard.active(user.id))
+
+    app.add_handler(MessageHandler(
+        (filters.PHOTO | filters.Document.ALL | filters.Sticker.ALL)
+        & _WMWizardActiveFilter(), bot1_wizard.on_media), group=1)
+    app.add_handler(MessageHandler(
+        filters.TEXT & _WMWizardActiveFilter(), bot1_wizard.on_text), group=1)
     app.add_handler(MessageHandler(_flt.Sticker.ALL, sticker_intake), group=1)
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
     # conversational /addcategory + /editcategory wizard (free-text answers)

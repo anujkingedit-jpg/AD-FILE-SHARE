@@ -98,6 +98,9 @@ DEFAULT_SETTINGS = {
     "protect_content": False,
     "with_file_message": None,   # custom post-delivery notice (/withfilemessages)
     "browse_enabled": True,      # v4.4: /onbrowse /offbrowse global switch for the genre browse menu
+    # v5.0: the chat Bot 2 copies videos into to obtain its own file_id and
+    # Telegram thumbnail (watermark covers + instant repeat deliveries).
+    "bot2_storage_chat_id": None,
 }
 
 # Fields a category document always carries (defaults for /addcategory).
@@ -255,6 +258,16 @@ async def connect():
     await _db.admin_state.create_index("user_id", unique=True)
     # v4.4: one doc per (category, genre) — upserts can never duplicate a genre
     await _db.genres.create_index([("category", 1), ("genre", 1)], unique=True)
+    # v5.0: watermarks + the cover/video caches (one row per key)
+    await _db.bot1_watermarks.create_index("added_at")
+    await _db.bot2_watermarks.create_index("added_at")
+    await _db.bot2_video_cache.create_index(
+        [("category", 1), ("message_id", 1)], unique=True)
+    await _db.bot2_cover_cache.create_index(
+        [("category", 1), ("message_id", 1), ("watermark_id", 1)], unique=True)
+    await _db.bot1_cover_cache.create_index(
+        [("cover_message_id", 1), ("watermark_id", 1)], unique=True)
+    await _db.bot1_cover_sources.create_index("cover_message_id", unique=True)
     await migrate_to_categories()
     return _db
 
@@ -1540,3 +1553,161 @@ async def premium_list(include_expired: bool = True) -> list:
 async def premium_purge_expired() -> int:
     r = await _db[PREMIUM_COLLECTION].delete_many({"expiry": {"$lte": now()}})
     return int(r.deleted_count)
+
+
+# ══════════════════════════════════════════════════════════════
+#  v5.0: WATERMARKS + the cover/video cache
+# ══════════════════════════════════════════════════════════════
+# bot1_watermarks / bot2_watermarks : one document per saved mark
+#   { _id: hex string, file_id, kind: photo|sticker|image,
+#     position_x, position_y, size_pct, opacity, added_at }
+# bot2_video_cache : Bot 2's own file_id + Telegram thumbnail for a video it
+#   copied once into its /storage chat  { category, message_id, chat_id,
+#     file_id, thumbnail_file_id, created_at }
+# bot2_cover_cache : a rendered cover per (video, watermark)
+#   { category, message_id, watermark_id, file_id, created_at }
+# bot1_cover_cache : a rendered cover per (post cover, watermark)
+#   { cover_message_id, watermark_id, file_id, created_at }
+# bot1_cover_sources : Bot 1's own photo file_id for a cover it could not
+#   download directly  { cover_message_id, file_id, created_at }
+BOT1_WATERMARKS = "bot1_watermarks"
+BOT2_WATERMARKS = "bot2_watermarks"
+
+
+def _wm_id(doc):
+    """A watermark document with its `_id` exposed as the string `id`."""
+    if not doc:
+        return None
+    out = dict(doc)
+    out["id"] = str(out.pop("_id"))
+    return out
+
+
+async def add_watermark(collection, data: dict) -> dict:
+    """Store one watermark; each wizard run ADDS one (never replaces)."""
+    doc = {
+        "_id": uuid.uuid4().hex,
+        "file_id": data.get("file_id"),
+        "kind": data.get("kind"),
+        "position_x": float(data.get("position_x") or 0.0),
+        "position_y": float(data.get("position_y") or 0.0),
+        "size_pct": float(data.get("size_pct") or 30.0),
+        "opacity": float(data.get("opacity") or 100.0),
+        "added_at": now(),
+    }
+    await _db[collection].insert_one(doc)
+    return _wm_id(doc)
+
+
+async def list_watermarks(collection) -> list:
+    cur = _db[collection].find({}).sort("added_at", 1)
+    return [_wm_id(d) async for d in cur]
+
+
+async def get_watermark(collection, mark_id):
+    return _wm_id(await _db[collection].find_one({"_id": str(mark_id)}))
+
+
+async def delete_watermark(collection, mark_id) -> bool:
+    r = await _db[collection].delete_one({"_id": str(mark_id)})
+    return bool(r.deleted_count)
+
+
+async def count_watermarks(collection) -> int:
+    return await _db[collection].count_documents({})
+
+
+# ── Bot 2's storage chat (/storage) ───────────────────────────
+async def get_storage_chat():
+    return (await get_settings()).get("bot2_storage_chat_id")
+
+
+async def set_storage_chat(chat_id):
+    await update_settings({"bot2_storage_chat_id": chat_id})
+
+
+# ── video cache: Bot 2's own file_id + thumbnail per source video ──
+async def video_cache_get(category, message_id):
+    return await _db.bot2_video_cache.find_one(
+        {"category": _norm_key(category) if category else None,
+         "message_id": int(message_id)})
+
+
+async def video_cache_put(category, message_id, chat_id, file_id,
+                          thumbnail_file_id):
+    key = {"category": _norm_key(category) if category else None,
+           "message_id": int(message_id)}
+    doc = dict(key, chat_id=chat_id, file_id=file_id,
+               thumbnail_file_id=thumbnail_file_id, created_at=now())
+    await _db.bot2_video_cache.update_one(key, {"$set": doc}, upsert=True)
+    return doc
+
+
+# ── rendered-cover caches (upload once, reuse forever) ────────
+async def cover_cache_get(kind, category, message_id, watermark_id):
+    """kind: 'bot2' (per video) or 'bot1' (per post cover)."""
+    coll = "bot2_cover_cache" if kind == "bot2" else "bot1_cover_cache"
+    key = ({"category": _norm_key(category) if category else None,
+            "message_id": int(message_id)}
+           if kind == "bot2" else {"cover_message_id": int(message_id)})
+    key["watermark_id"] = str(watermark_id)
+    doc = await _db[coll].find_one(key)
+    return (doc or {}).get("file_id")
+
+
+async def cover_cache_put(kind, category, message_id, watermark_id, file_id):
+    coll = "bot2_cover_cache" if kind == "bot2" else "bot1_cover_cache"
+    key = ({"category": _norm_key(category) if category else None,
+            "message_id": int(message_id)}
+           if kind == "bot2" else {"cover_message_id": int(message_id)})
+    key["watermark_id"] = str(watermark_id)
+    await _db[coll].update_one(key, {"$set": dict(
+        key, file_id=file_id, created_at=now())}, upsert=True)
+    return file_id
+
+
+async def cover_cache_forget(kind, category, message_id, watermark_id):
+    coll = "bot2_cover_cache" if kind == "bot2" else "bot1_cover_cache"
+    key = ({"category": _norm_key(category) if category else None,
+            "message_id": int(message_id)}
+           if kind == "bot2" else {"cover_message_id": int(message_id)})
+    key["watermark_id"] = str(watermark_id)
+    await _db[coll].delete_one(key)
+
+
+async def cover_source_get(cover_message_id):
+    """Bot 1's own copy of a cover it could not download from the channel."""
+    doc = await _db.bot1_cover_sources.find_one(
+        {"cover_message_id": int(cover_message_id)})
+    return (doc or {}).get("file_id")
+
+
+async def cover_source_put(cover_message_id, file_id):
+    key = {"cover_message_id": int(cover_message_id)}
+    await _db.bot1_cover_sources.update_one(
+        key, {"$set": dict(key, file_id=file_id, created_at=now())}, upsert=True)
+    return file_id
+
+
+# ── preview sources ───────────────────────────────────────────
+async def latest_item_with_videos():
+    """The newest indexed item that actually carries a video (any pipeline)."""
+    cur = _db.files.find({"videos.0": {"$exists": True}}).sort(
+        [("created_at", -1), ("db_message_id", -1)]).limit(25)
+    async for item in cur:
+        videos = [v for v in (item.get("videos") or [])
+                  if v.get("db_message_id")]
+        if videos:
+            return item
+    return None
+
+
+async def latest_posted_cover():
+    """The newest POSTED item that has a cover — Bot 1's preview base."""
+    q = {"posted": True, "cover_message_id": {"$ne": None}}
+    cur = _db.files.find(q).sort(
+        [("posted_at", -1), ("db_message_id", -1)]).limit(25)
+    async for item in cur:
+        if item.get("cover_message_id"):
+            return item
+    return None
