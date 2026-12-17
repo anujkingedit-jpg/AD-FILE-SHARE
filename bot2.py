@@ -15,8 +15,10 @@ and carries its own /broadcast + /checkram admin commands.
 import asyncio
 import logging
 import re
+from io import BytesIO
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
+                      InputMediaVideo, Update)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -30,6 +32,7 @@ from telegram.ext import (
 import config
 import db
 import force_sub
+import watermarks
 
 
 async def _ban_msg():
@@ -591,6 +594,279 @@ async def withfilemessages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ {prefix}Your with-file message is saved.\n\nPreview:\n{preview}")
 
 
+# ══════════════════════════════════════════════════════════════
+#  v5.0: STORAGE CHAT + WATERMARKS
+# ══════════════════════════════════════════════════════════════
+# Telegram file_ids are BOT specific and the database stores a video only as
+# {db_message_id, caption}. Bot 2 therefore needs its own handle on every
+# video: the FIRST time one is used it is copied ONCE into the /storage chat
+# (server-side, no download), that message is kept, and its file_id plus
+# Telegram's thumbnail file_id are remembered. Repeat deliveries, and every
+# watermarked cover, then cost nothing extra.
+async def _storage_chat():
+    """The configured storage chat (None when /storage was never run)."""
+    raw = await db.get_storage_chat()
+    if raw in (None, "", 0):
+        return None
+    if isinstance(raw, str) and raw.startswith("@"):
+        return raw           # a public @username was stored as given
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return raw if raw else None
+
+
+def _parse_chat_id(text):
+    """A numeric id, or @username / t.me link, or None."""
+    raw = str(text or "").strip()
+    if raw.startswith("https://t.me/"):
+        return "@" + raw[len("https://t.me/"):].strip("/")
+    if raw.startswith("@"):
+        return raw
+    return int(raw) if raw.lstrip("-").isdigit() else None
+
+
+def _forwarded_chat_id(message):
+    """The chat a message was forwarded from (Bot API 7 origin, legacy field)."""
+    origin = getattr(message, "forward_origin", None)
+    chat = getattr(origin, "chat", None)
+    if chat is not None and getattr(chat, "id", None):
+        return chat.id
+    legacy = getattr(message, "forward_from_chat", None)
+    return getattr(legacy, "id", None)
+
+
+async def _download_file(bot, file_id):
+    """Bytes of a Telegram file, or None (never raises)."""
+    try:
+        handle = await bot.get_file(file_id)
+        return bytes(await handle.download_as_bytearray())
+    except Exception as exc:
+        log.warning("v5.0: download failed for %s: %s",
+                    str(file_id)[:28], type(exc).__name__)
+        return None
+
+
+@admin_only
+async def cmd_storage(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/storage <chat_id | @username | off> — the chat Bot 2 caches videos and
+    rendered covers in. A forwarded message from that chat works too: Bot 2
+    reads the chat it came from. Posting rights are verified before saving."""
+    message = update.message
+    args = list(context.args or [])
+    raw = " ".join(args).strip()
+    if raw.lower() in ("off", "none", "clear", "reset"):
+        await db.set_storage_chat(None)
+        await update.message.reply_text(
+            "🗑 <b>Storage chat cleared.</b>\n\n"
+            "Deliveries fall back to plain server-side copies (no albums, "
+            "no watermarks). Set it again with /storage &lt;chat_id&gt;.",
+            parse_mode="HTML")
+        return
+    target = None
+    if raw:
+        target = _parse_chat_id(raw)
+        if target is None:
+            await update.message.reply_text(
+                "Usage: /storage &lt;chat_id | @username | off&gt;\n\n"
+                "Easiest way: forward me any message from the chat (or "
+                "channel) that should hold the cache — I read the chat it "
+                "came from.\n\n"
+                "Bot 2 must be able to POST there, so add it as an admin "
+                "with post rights.", parse_mode="HTML")
+            return
+    else:
+        target = _forwarded_chat_id(message)
+        if not target and message.reply_to_message is not None:
+            target = _forwarded_chat_id(message.reply_to_message)
+        if not target:
+            await update.message.reply_text(
+                "Forward me a message from the chat Bot 2 should cache in — "
+                "or send /storage &lt;chat_id&gt; (<code>off</code> to clear).",
+                parse_mode="HTML")
+            return
+    title, chat = None, None
+    try:
+        chat = await context.bot.get_chat(target)
+        title = getattr(chat, "title", None) or getattr(chat, "username", None)
+    except Exception as exc:
+        log.warning("v5.0: get_chat(%s) failed: %s", target, exc)
+    try:
+        probe = await context.bot.send_message(
+            chat_id=target,
+            text="✅ This chat is now Bot 2's storage cache.\n"
+                 "Videos and watermarked covers are kept here so repeat "
+                 "deliveries are instant. Please leave this message alone.")
+    except Exception as exc:
+        await update.message.reply_text(
+            f"❌ I cannot post in that chat: <code>{type(exc).__name__}</code>\n\n"
+            "Add Bot 2 as an admin with post rights there, then run /storage "
+            "again.", parse_mode="HTML")
+        return
+    await db.set_storage_chat(getattr(chat, "id", None) or target)
+    try:
+        await context.bot.delete_message(target, probe.message_id)
+    except Exception:
+        pass
+    await update.message.reply_text(
+        f"✅ <b>Storage chat linked</b>\n{('Title: ' + str(title) + chr(10)) if title else ''}"
+        f"Chat id: <code>{target}</code>\n\n"
+        "Bot 2 now copies each video here ONCE to get its own file_id and "
+        "Telegram thumbnail — repeat deliveries, albums and watermark covers "
+        "come from that cache.\n"
+        "Change it any time with /storage &lt;chat_id&gt;, clear it with "
+        "/storage off.", parse_mode="HTML")
+
+
+async def _ensure_video_copy(bot, item, video, storage=None):
+    """Copy one video into the storage chat once; return the cached row.
+
+    Row: {file_id (Bot 2's own), thumbnail_file_id, chat_id}. None when the
+    copy failed or no storage chat is configured — callers then fall back to
+    today's copy_message path.
+    """
+    message_id = (video or {}).get("db_message_id")
+    if not message_id:
+        return None
+    category = item.get("category")
+    cached = await db.video_cache_get(category, message_id)
+    if cached and cached.get("file_id"):
+        return cached
+    storage = storage or await _storage_chat()
+    if not storage:
+        return None
+    channel = await _db_channel_for(item)
+    if not channel:
+        return None
+    try:
+        copied = await bot.copy_message(
+            chat_id=storage, from_chat_id=channel, message_id=message_id)
+    except Exception as exc:
+        log.warning("v5.0: storage copy of video %s failed: %s",
+                    message_id, type(exc).__name__)
+        return None
+    media = getattr(copied, "video", None)
+    file_id = getattr(media, "file_id", None)
+    if not file_id:
+        log.warning("v5.0: storage copy of %s returned no video", message_id)
+        return None
+    thumb = getattr(media, "thumbnail", None)
+    return await db.video_cache_put(
+        category, message_id, storage, file_id, getattr(thumb, "file_id", None))
+
+
+async def _watermarked_cover(bot, item, video, mark, info=None):
+    """Rendered cover photo file_id for (video, watermark) — built once.
+
+    The base is the video's OWN Telegram thumbnail (never the video), the
+    rendered photo is uploaded once to the storage chat and its file_id is
+    cached per (category, video message id, watermark id).
+    """
+    message_id = (video or {}).get("db_message_id")
+    if not message_id:
+        return None
+    category = item.get("category")
+    mark_id = (mark or {}).get("id")
+    cached = await db.cover_cache_get("bot2", category, message_id, mark_id)
+    if cached:
+        return cached
+    info = info or await _ensure_video_copy(bot, item, video)
+    thumb_id = (info or {}).get("thumbnail_file_id")
+    if not thumb_id:
+        log.info("v5.0: video %s has no Telegram thumbnail - delivered "
+                 "unwatermarked", message_id)
+        return None
+    thumbnail = await _download_file(bot, thumb_id)
+    mark_image = await _download_file(bot, mark.get("file_id"))
+    if not thumbnail or not mark_image:
+        return None
+    try:
+        rendered = watermarks.render(
+            thumbnail, mark_image, mark.get("position_x"),
+            mark.get("position_y"), mark.get("size_pct"), mark.get("opacity"))
+    except Exception as exc:
+        log.warning("v5.0: compositing video %s failed: %s", message_id, exc)
+        return None
+    storage = (info or {}).get("chat_id") or await _storage_chat()
+    uploaded = await _send_with_retry(bot.send_photo, chat_id=storage,
+                                      photo=BytesIO(rendered))
+    if uploaded is None:
+        log.warning("v5.0: cover upload for video %s failed", message_id)
+        return None
+    photos = getattr(uploaded, "photo", None) or []
+    if not photos:
+        return None
+    return await db.cover_cache_put(
+        "bot2", category, message_id, mark_id, photos[-1].file_id)
+
+
+async def _wm_preview_source(bot, chat_id):
+    """Base image for the wizard preview: the Telegram thumbnail of the
+    newest indexed video (copied into the storage chat once)."""
+    if not await _storage_chat():
+        raise watermarks.WatermarkSourceError(
+            "Set my storage chat first with /storage — the video thumbnail "
+            "comes from there.")
+    item = await db.latest_item_with_videos()
+    if not item:
+        raise watermarks.WatermarkSourceError(
+            "No indexed video with a thumbnail yet — scan a post first, then "
+            "run this again.")
+    videos = [v for v in (item.get("videos") or []) if v.get("db_message_id")]
+    for video in videos[:5]:
+        info = await _ensure_video_copy(bot, item, video)
+        thumb_id = (info or {}).get("thumbnail_file_id")
+        if not thumb_id:
+            continue
+        data = await _download_file(bot, thumb_id)
+        if data:
+            return data
+    raise watermarks.WatermarkSourceError(
+        "The newest post's videos have no Telegram thumbnail, so there is "
+        "nothing to preview a mark on. Try a post that has a thumbnail.")
+
+
+async def _wm_mark_bytes(bot, file_id):
+    data = await _download_file(bot, file_id)
+    if not data:
+        raise watermarks.WatermarkSourceError(
+            "I could not download that image. Send it again.")
+    return data
+
+
+async def _wm_ready(bot):
+    if await _storage_chat():
+        return True, ""
+    return False, ("⚠️ Set my storage chat first with /storage — watermarked "
+                   "covers are built from the videos cached there.")
+
+
+bot2_wizard = watermarks.WatermarkWizard(
+    label="Bot 2 watermark",
+    preview_hint="the newest post's video thumbnail",
+    command="setwatermark",
+    save_mark=lambda data: db.add_watermark(db.BOT2_WATERMARKS, data),
+    list_marks=lambda: db.list_watermarks(db.BOT2_WATERMARKS),
+    get_mark=lambda mark_id: db.get_watermark(db.BOT2_WATERMARKS, mark_id),
+    delete_mark=lambda mark_id: db.delete_watermark(db.BOT2_WATERMARKS,
+                                                    mark_id),
+    preview_source=_wm_preview_source,
+    mark_bytes=_wm_mark_bytes,
+    ready=_wm_ready,
+)
+
+
+async def cmd_setwatermark(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/setwatermark — owner-only wizard: image or STATIC sticker, position,
+    size, opacity, preview on a video thumbnail, save. Each run adds one."""
+    await bot2_wizard.start(update, context)
+
+
+async def cmd_listwatermark(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/listwatermark — every saved watermark with preview and delete."""
+    await bot2_wizard.send_list(update, context)
+
+
 # ── delivery ──────────────────────────────────────────────────
 # Delivery hotfix: use Bot API copy_message; no source-message prefetch.
 _COPY_ATTEMPTS = 4
@@ -626,19 +902,230 @@ def _has_files(item):
                           or item.get('docs')))
 
 
+def _video_caption_kwargs(media, settings, *, keep_source=True):
+    """The caption rules of the existing delivery (v4.0/v4.7), unchanged.
+
+    `keep_source=True` (albums, sendVideo) always carries the video's own
+    caption — sendMediaGroup/sendVideo do not inherit it the way copyMessage
+    does. `keep_source=False` reproduces the old copy_message behaviour: a
+    caption is passed ONLY when /addfilecaption added something."""
+    from html import escape, unescape
+    import re as _re
+    original = (media.get('caption') or '').strip()
+    html_extra = settings.get('file_caption_extra_html')
+    plain_extra = settings.get('file_caption_extra')
+    if html_extra:
+        # Stored source captions are plain text; do not parse them as HTML.
+        caption = (escape(original) + '\n' + str(html_extra).strip()).strip()
+        # Never truncate midway through an HTML tag/entity. Oversized
+        # formatted captions use the plain fallback instead.
+        if len(caption) <= 1024:
+            return {'caption': caption, 'parse_mode': 'HTML'}
+        extra = plain_extra or unescape(_re.sub('<[^>]*>', '', str(html_extra)))
+        caption = (original + '\n' + str(extra).strip()).strip()[:1024]
+        return {'caption': caption} if caption else {}
+    if plain_extra:
+        caption = (original + '\n' + str(plain_extra).strip()).strip()[:1024]
+        return {'caption': caption} if caption else {}
+    if keep_source and original:
+        return {'caption': original[:1024]}
+    return {}
+
+
+async def _send_with_retry(call, **kwargs):
+    """Any Bot API send with the same flood-wait policy as copy_message:
+    honour the full RetryAfter; any other error returns None (never raises)."""
+    from datetime import timedelta
+    from telegram.error import RetryAfter
+    for attempt in range(_COPY_ATTEMPTS):
+        try:
+            return await call(**kwargs)
+        except RetryAfter as exc:
+            delay = exc.retry_after
+            seconds = (delay.total_seconds() if isinstance(delay, timedelta)
+                       else float(delay))
+            log.warning("v5.0: %s RetryAfter %.1fs attempt=%s/%s",
+                        getattr(call, '__name__', 'send'), seconds,
+                        attempt + 1, _COPY_ATTEMPTS)
+            if attempt + 1 == _COPY_ATTEMPTS:
+                return None
+            await asyncio.sleep(max(0.0, seconds) + 1.0)
+        except Exception as exc:
+            log.error("v5.0: %s failed: %s",
+                      getattr(call, '__name__', 'send'), type(exc).__name__)
+            return None
+    return None
+
+
+async def _queue_deletions(chat_id, message_ids, minutes):
+    ids = [m for m in (message_ids or []) if m]
+    if ids and minutes and minutes > 0:
+        await db.add_deletion(chat_id, ids, db.now() + minutes * 60,
+                              bot='bot2')
+
+
+async def _copy_videos(bot, chat_id, videos, *, channel, settings, protect,
+                       minutes):
+    """Today's behaviour: one server-side copy_message per video."""
+    count = failed = 0
+    for pos, video in enumerate(videos):
+        kwargs = dict(chat_id=chat_id, from_chat_id=channel,
+                      message_id=video['db_message_id'],
+                      protect_content=protect)
+        kwargs.update(_video_caption_kwargs(video, settings, keep_source=False))
+        sent = await _copy_delivery_message(bot, **kwargs)
+        if sent is None:
+            failed += 1
+        else:
+            count += 1
+            await _queue_deletions(chat_id, [getattr(sent, 'message_id', None)],
+                                   minutes)
+        if pos + 1 < len(videos):
+            await asyncio.sleep(_COPY_GAP)
+    return count, failed
+
+
+async def _send_single_video(bot, chat_id, row, *, channel, settings, protect,
+                             minutes):
+    """One video by its cached file_id — sendVideo(video, cover) — keeping that
+    video's own caption (and the /addfilecaption extra) exactly like the
+    copy_message path does. Falls back to a plain copy when Telegram refuses."""
+    kwargs = dict(chat_id=chat_id, video=row['file_id'],
+                  protect_content=protect)
+    if row.get('cover_file_id'):
+        kwargs['cover'] = row['cover_file_id']
+    kwargs.update(_video_caption_kwargs(row['video'], settings))
+    sent = await _send_with_retry(bot.send_video, **kwargs)
+    if sent is None:
+        log.warning("v5.0: sendVideo failed for %s - copying it instead",
+                    row['video'].get('db_message_id'))
+        return await _copy_videos(bot, chat_id, [row['video']], channel=channel,
+                                  settings=settings, protect=protect,
+                                  minutes=minutes)
+    await _queue_deletions(chat_id, [getattr(sent, 'message_id', None)], minutes)
+    return 1, 0
+
+
+async def _send_album(bot, chat_id, rows, *, channel, settings, protect,
+                      minutes):
+    """sendMediaGroup of up to 10 videos, order kept, covers included.
+
+    InputMediaVideo DOES accept `cover` (Bot API 7.6+), so a watermarked video
+    rides the album like any other — no separate sendVideo is needed. Each item
+    is an InputMediaVideo with its OWN caption (`InputMediaVideo.caption`), so
+    every video keeps the caption it has today under copy_message."""
+    media = []
+    for row in rows:
+        media.append(InputMediaVideo(
+            media=row['file_id'], cover=row.get('cover_file_id') or None,
+            **_video_caption_kwargs(row['video'], settings)))
+    messages = await _send_with_retry(
+        bot.send_media_group, chat_id=chat_id, media=media,
+        protect_content=protect)
+    if not messages:
+        log.warning("v5.0: album of %d failed - falling back per video",
+                    len(rows))
+        return await _send_videos_individually(
+            bot, chat_id, rows, channel=channel, settings=settings,
+            protect=protect, minutes=minutes)
+    ids = [getattr(m, 'message_id', None) for m in (messages or [])]
+    ids = [i for i in ids if i]
+    await _queue_deletions(chat_id, ids, minutes)
+    return len(ids), max(0, len(rows) - len(ids))
+
+
+async def _send_videos_individually(bot, chat_id, rows, *, channel, settings,
+                                    protect, minutes):
+    count = failed = 0
+    for position, row in enumerate(rows):
+        c, f = await _send_single_video(
+            bot, chat_id, row, channel=channel, settings=settings,
+            protect=protect, minutes=minutes)
+        count += c
+        failed += f
+        if position + 1 < len(rows):
+            await asyncio.sleep(_COPY_GAP)
+    return count, failed
+
+
+async def _deliver_videos(bot, chat_id, item, videos, *, channel, settings,
+                          protect, minutes):
+    """v5.0 video delivery. Returns (delivered, failed).
+
+    Route (verified against the Bot API docs, see GUIDE.md):
+      * /storage not set      -> today's behaviour: one copy_message per video
+      * otherwise             -> Bot 2's own cached file_ids sent as albums of
+                                 up to 10 (order kept), a lone video through
+                                 sendVideo(video, cover)
+      * a video without a Telegram thumbnail -> delivered unwatermarked, logged
+      * album or sendVideo failure -> per-video sendVideo, then copy_message
+      * every video keeps its OWN caption, in an album or alone
+    """
+    if not videos:
+        return 0, 0
+    storage = await _storage_chat()
+    if not storage:
+        return await _copy_videos(bot, chat_id, videos, channel=channel,
+                                  settings=settings, protect=protect,
+                                  minutes=minutes)
+    marks = await db.list_watermarks(db.BOT2_WATERMARKS)
+    mark = watermarks.pick(marks) if marks else None
+    prepared = []
+    for video in videos:
+        info = await _ensure_video_copy(bot, item, video, storage)
+        row = {'video': video, 'file_id': (info or {}).get('file_id'),
+               'cover_file_id': None}
+        if row['file_id'] and mark:
+            row['cover_file_id'] = await _watermarked_cover(
+                bot, item, video, mark, info)
+        prepared.append(row)
+    # Contiguous runs keep the post's order; at most 10 videos per album.
+    groups, run = [], []
+    for row in prepared:
+        if row['file_id']:
+            run.append(row)
+            if len(run) == 10:
+                groups.append(('album', run))
+                run = []
+        else:
+            if run:
+                groups.append(('album', run))
+                run = []
+            groups.append(('copy', [row['video']]))
+    if run:
+        groups.append(('album', run))
+    count = failed = 0
+    for kind, rows in groups:
+        if kind == 'copy':
+            c, f = await _copy_videos(bot, chat_id, rows, channel=channel,
+                                      settings=settings, protect=protect,
+                                      minutes=minutes)
+        elif len(rows) == 1:
+            c, f = await _send_single_video(
+                bot, chat_id, rows[0], channel=channel, settings=settings,
+                protect=protect, minutes=minutes)
+        else:
+            c, f = await _send_album(
+                bot, chat_id, rows, channel=channel, settings=settings,
+                protect=protect, minutes=minutes)
+        count += c
+        failed += f
+        await asyncio.sleep(_COPY_GAP)
+    return count, failed
+
+
 async def _deliver_files(bot, chat_id, item, *, index=None, note=True):
-    """Copy selected video(s), subtitles and documents without downloading bytes.
+    """Deliver selected video(s), subtitles and documents without downloading.
 
-    v4.9.31: documents (PDF/zip/epub/...) are first-class: they are copied
-    after the videos and subtitles with the same protect_content flag, the
-    same per-copy gap and one auto-delete entry each. An item with no video
-    but a PDF still delivers that PDF.
+    v5.0: videos go through _deliver_videos (albums + watermarked covers when
+    Bot 2 has its /storage chat, today's per-file copies otherwise).
+    Documents (PDF/zip/epub/...) and subtitles stay individual server-side
+    copies, after the videos, with the same protect_content flag, the same
+    per-copy gap and one auto-delete entry each. An item with no video but a
+    PDF still delivers that PDF.
 
-    This restores individual server-side copies, not album grouping. Queue
-    each successful copy for deletion immediately, even if a later copy fails.
     Return the number delivered; a zero-delivery attempt need not burn a token.
     """
-    from html import escape
     channel = await _db_channel_for(item)
     if not channel:
         await bot.send_message(chat_id, "❌ Delivery channel is not configured.")
@@ -656,42 +1143,25 @@ async def _deliver_files(bot, chat_id, item, *, index=None, note=True):
     else:
         # Legacy button or a no-video item: never crash, never skip the files.
         selected = []
-    entries = [(v, True) for v in selected]
+    entries = []
     if index is None or index == 0 or not videos:
-        entries += [(s, False) for s in (item.get('srts') or [])]
+        entries += list(item.get('srts') or [])
     # Documents belong to the ITEM, not to one version: always delivered last.
-    entries += [(d, False) for d in docs]
-    count = 0
-    failed = 0
-    for pos, (media, is_video) in enumerate(entries):
+    entries += list(docs)
+    count, failed = await _deliver_videos(
+        bot, chat_id, item, selected, channel=channel, settings=settings,
+        protect=protect, minutes=minutes)
+    for pos, media in enumerate(entries):
         kwargs = dict(chat_id=chat_id, from_chat_id=channel,
-                      message_id=media['db_message_id'], protect_content=protect)
-        if is_video:
-            original = (media.get('caption') or '').strip()
-            html_extra = settings.get('file_caption_extra_html')
-            plain_extra = settings.get('file_caption_extra')
-            if html_extra:
-                # Stored source captions are plain text; do not parse them as HTML.
-                caption = (escape(original) + '\n' + str(html_extra).strip()).strip()
-                # Never truncate midway through an HTML tag/entity. Oversized
-                # formatted captions use the plain fallback instead.
-                if len(caption) <= 1024:
-                    kwargs.update(caption=caption, parse_mode='HTML')
-                else:
-                    import re as _re
-                    from html import unescape
-                    extra = plain_extra or unescape(_re.sub('<[^>]*>', '', str(html_extra)))
-                    kwargs['caption'] = (original + '\n' + str(extra).strip()).strip()[:1024]
-            elif plain_extra:
-                kwargs['caption'] = (original + '\n' + str(plain_extra).strip()).strip()[:1024]
+                      message_id=media['db_message_id'],
+                      protect_content=protect)
         sent = await _copy_delivery_message(bot, **kwargs)
         if sent is None:
             failed += 1
         else:
             count += 1
-            if minutes and minutes > 0:
-                await db.add_deletion(chat_id, [sent.message_id],
-                                      db.now() + minutes * 60, bot='bot2')
+            await _queue_deletions(chat_id, [getattr(sent, 'message_id', None)],
+                                   minutes)
         if pos + 1 < len(entries):
             await asyncio.sleep(_COPY_GAP)
     if failed:
@@ -857,6 +1327,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "\n<b>▸ Delivery</b>\n"
             "/setautodelete &lt;time&gt; — auto-delete timer for delivered files\n"
             "/withfilemessages [time] &lt;text&gt; — the deletion notice text\n"
+            "\n<b>▸ Watermarks</b> (owner only)\n"
+            "/storage &lt;chat_id | off&gt; — the chat videos &amp; covers are cached in\n"
+            "/setwatermark — new watermark: image/sticker · position · size · opacity · preview\n"
+            "/listwatermark — every watermark: preview · delete\n"
             "\n<b>▸ Force-subscribe</b> (same shared list as Bot 1)\n"
             "/setforcesub &lt;channel_id | off&gt; [category] — require a channel to join\n"
             "/forcesublist — every required channel (global + per category)\n"
@@ -930,6 +1404,12 @@ def build_bot2() -> Application:
     # v4.7: /broadcast (Bot 2 audience) + /checkram
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("checkram", cmd_checkram))
+    # v5.0: storage chat + the owner-only watermark wizard (Bot 2)
+    app.add_handler(CommandHandler("storage", cmd_storage))
+    app.add_handler(CommandHandler("setwatermark", cmd_setwatermark))
+    app.add_handler(CommandHandler("listwatermark", cmd_listwatermark))
+    app.add_handler(CallbackQueryHandler(bot2_wizard.on_callback,
+                                         pattern=r"^wm:"))
     # v4.9.31: force-sub ADMIN SURFACE on Bot 2. The same three coroutines
     # Bot 1 uses — one shared settings/category document, so either bot
     # configures one list. Imported lazily (bot1_admin is a big module that
@@ -943,6 +1423,30 @@ def build_bot2() -> Application:
     # v4.7: Bot 2's own force-sub gate — join requests + 'I've Joined' button
     app.add_handler(CallbackQueryHandler(on_checksub2, pattern=r"^sub2:"))
     app.add_handler(ChatJoinRequestHandler(on_join_request))
+    # v5.0: the watermark wizard's free-text / media answers. Group 1 runs
+    # only for the admin who has a wizard open (own UpdateFilter, PTB 21), and
+    # these are registered BEFORE the broadcast handler: PTB runs only the
+    # FIRST matching handler per group, and the broadcast filter is a bare
+    # TEXT one.
+    class _WizardTextFilter(filters.UpdateFilter):
+        name = "bot2_watermark_text"
+
+        def filter(self, update):
+            user = getattr(update, "effective_user", None)
+            return bool(user and bot2_wizard.active(user.id))
+
+    class _WizardMediaFilter(filters.UpdateFilter):
+        name = "bot2_watermark_media"
+
+        def filter(self, update):
+            user = getattr(update, "effective_user", None)
+            return bool(user and bot2_wizard.active(user.id))
+
+    app.add_handler(MessageHandler(filters.TEXT & _WizardTextFilter(),
+                                   bot2_wizard.on_text), group=1)
+    app.add_handler(MessageHandler(
+        (filters.PHOTO | filters.Document.ALL | filters.Sticker.ALL)
+        & _WizardMediaFilter(), bot2_wizard.on_media), group=1)
     # v4.7: captures the admin's auto-delete answer after /broadcast
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
                                    broadcast_pending_reply), group=1)
